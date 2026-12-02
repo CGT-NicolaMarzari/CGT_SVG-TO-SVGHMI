@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SVG → SVGHMI (Siemens Unified)</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:13px system-ui,Segoe UI,Arial,sans-serif;color:#222;background:#f4f5f7}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 14px;background:#fff;border-bottom:1px solid #ddd}
+header h1{font-size:15px;margin:0 8px 0 0}
+main{display:grid;grid-template-columns:260px 1fr 320px;gap:10px;padding:10px;height:calc(100vh - 56px)}
+section{background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;overflow:auto}
+h3,h4{margin:6px 0}
+h4{font-size:12px;text-transform:uppercase;color:#666;margin-top:14px}
+input,select,button{font:inherit;padding:3px 6px}
+button{cursor:pointer}
+.row{display:flex;gap:6px;align-items:center;margin:4px 0}
+.row input[type=text],.row .pn,.row .av{flex:1;min-width:0}
+.muted{color:#777}
+.tag{background:#eef;border-radius:3px;padding:1px 5px;font-size:11px}
+#list button{display:block;width:100%;text-align:left;border:0;background:none;padding:3px 6px;border-radius:4px}
+#list button:hover{background:#eef}
+#list button.on{background:#cde}
+#stage{position:relative;min-height:420px;height:100%;background:repeating-conic-gradient(#eee 0 25%,#fff 0 50%) 0 0/16px 16px;border:1px solid #ccc}
+#stage svg{width:100%;height:100%;display:block}
+#hl{position:absolute;display:none;pointer-events:none;border:2px dashed #e0245e;background:rgba(224,36,94,.08)}
+label{display:block;margin:4px 0}
+#log{white-space:pre-wrap;font-size:12px;margin-top:8px}
+.err{color:#b00020}.warn{color:#8a5a00}.ok{color:#116611}
+textarea{width:100%;height:200px;font:11px monospace;margin-top:8px}
+@media(max-width:900px){main{grid-template-columns:1fr;height:auto}}
+</style>
+</head>
+<body>
+<header>
+  <h1>SVG → SVGHMI</h1>
+  <input type="file" id="file" accept=".svg,image/svg+xml">
+  <label>Widget name <input id="name" value="MyIcon" size="14"></label>
+  <label>Version <input id="ver" value="1.0.0" size="6"></label>
+  <button id="preview">Code preview</button>
+  <button id="export">Export .svghmi</button>
+</header>
+<main>
+  <section>
+    <h3>Exposed parameters</h3>
+    <div id="params"></div>
+    <div class="row"><button id="addColor">+ Color</button><button id="addBool">+ Boolean</button></div>
+    <button id="bindAll" style="width:100%;margin-top:6px">Bind color to all shapes</button>
+    <h3 style="margin-top:16px">Elements</h3>
+    <div id="list"><span class="muted">Load an SVG</span></div>
+  </section>
+  <section>
+    <div id="stage"><div id="hl"></div></div>
+    <div id="log"></div>
+    <textarea id="out" style="display:none" readonly></textarea>
+  </section>
+  <section id="props"><span class="muted">Click an element in the drawing or in the list.</span></section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const GRAPHIC = 'path,rect,circle,ellipse,line,polyline,polygon,g,text,use';
+const FLAT = new Set(['path','rect','circle','ellipse','line','polyline','polygon','text']);
+const PRES = ['fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-opacity','stroke-miterlimit','stroke-dasharray'];
+const SKIP_TAGS = new Set(['title','desc','metadata','style']);
+
+let svg = null, sel = null;
+const binds = new Map();               // element -> {fill, stroke, show, neg}
+let params = [{name:'IconColor', type:'HmiColor', default:'0xFF000000'}];
+
+/* ---------- loading ---------- */
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => load(r.result, f.name);
+  r.readAsText(f);
+};
+
+function load(text, fname) {
+  const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+  if (doc.querySelector('parsererror') || doc.documentElement.localName !== 'svg') return alert('Invalid SVG file.');
+  svg = document.importNode(doc.documentElement, true);
+  if (!svg.getAttribute('viewBox')) {
+    const w = parseFloat(svg.getAttribute('width')), h = parseFloat(svg.getAttribute('height'));
+    svg.setAttribute('viewBox', `0 0 ${w || 24} ${h || 24}`);
+  }
+  binds.clear(); sel = null;
+  $('stage').replaceChildren(svg, $('hl'));
+  // unique id for every graphic element
+  const used = new Set(); let n = 0;
+  shapes().forEach(el => {
+    let id = el.getAttribute('id');
+    if (!id || used.has(id)) { do { id = `${el.localName}_${++n}`; } while (used.has(id) || svg.querySelector('#' + id)); el.setAttribute('id', id); }
+    used.add(id);
+  });
+  $('name').value = (fname.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_')) || 'MyIcon';
+  svg.addEventListener('click', ev => {
+    const t = ev.target.closest(GRAPHIC);
+    if (t && t !== svg && svg.contains(t)) select(t);
+  });
+  refreshList(); renderProps(); hl();
+  log([]);
+}
+
+const shapes = () => svg ? [...svg.querySelectorAll(GRAPHIC)].filter(el => !el.closest('defs')) : [];
+
+/* ---------- list and selection ---------- */
+function refreshList() {
+  const l = $('list'); l.innerHTML = '';
+  shapes().forEach(el => {
+    const b = binds.get(el) || {};
+    const mark = (b.fill ? ' F' : '') + (b.stroke ? ' S' : '') + (b.show ? ' V' : '');
+    const btn = document.createElement('button');
+    btn.className = el === sel ? 'on' : '';
+    btn.innerHTML = `${esc(el.id)} <span class="tag">${el.localName}</span>${mark ? ` <span class="tag">🔗${mark}</span>` : ''}`;
+    btn.onclick = () => select(el);
+    l.appendChild(btn);
+  });
+}
+function select(el) { sel = el; refreshList(); renderProps(); hl(); }
+function hl() {
+  const h = $('hl');
+  if (!sel) { h.style.display = 'none'; return; }
+  const r = sel.getBoundingClientRect(), s = $('stage').getBoundingClientRect();
+  Object.assign(h.style, {display:'block', left:(r.left - s.left) + 'px', top:(r.top - s.top) + 'px', width:r.width + 'px', height:r.height + 'px'});
+}
+addEventListener('resize', hl);
+
+/* ---------- properties panel ---------- */
+function renderProps() {
+  const p = $('props');
+  if (!sel) { p.innerHTML = '<span class="muted">Click an element in the drawing or in the list.</span>'; return; }
+  const b = binds.get(sel) || {};
+  const colors = params.filter(x => x.type === 'HmiColor'), bools = params.filter(x => x.type === 'boolean');
+  const opt = (list, cur) => '<option value="">— none —</option>' + list.map(x => `<option ${x.name === cur ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+  const isG = sel.localName === 'g';
+  p.innerHTML = `<h3>&lt;${sel.localName}&gt; ${esc(sel.id)}</h3>
+    <h4>Dynamization</h4>
+    ${isG ? '' : `<label>fill ← <select id="bFill">${opt(colors, b.fill)}</select></label>
+    <label>stroke ← <select id="bStroke">${opt(colors, b.stroke)}</select></label>
+    <div class="muted">Verified in Unified: fill, display. stroke still to be tested.</div>`}
+    <label>visible when <select id="bShow">${opt(bools, b.show)}</select>
+      <label style="display:inline"><input type="checkbox" id="bNeg" ${b.neg ? 'checked' : ''}> negated</label></label>
+    <h4>Attributes</h4><div id="attrs"></div>
+    <button id="addAttr">+ attribute</button>`;
+  const setB = () => {
+    const o = {fill: $('bFill')?.value, stroke: $('bStroke')?.value, show: $('bShow').value, neg: $('bNeg').checked};
+    Object.keys(o).forEach(k => { if (!o[k]) delete o[k]; });
+    if (Object.keys(o).length) binds.set(sel, o); else binds.delete(sel);
+    refreshList();
+  };
+  ['bFill','bStroke','bShow','bNeg'].forEach(i => $(i) && ($(i).onchange = setB));
+  renderAttrs();
+  $('addAttr').onclick = () => {
+    const n = prompt('Attribute name (e.g. stroke-width):');
+    if (n) { sel.setAttribute(n.trim(), ''); renderAttrs(); }
+  };
+}
+function renderAttrs() {
+  const box = $('attrs'); box.innerHTML = '';
+  [...sel.attributes].forEach(at => {
+    const row = document.createElement('div'); row.className = 'row';
+    row.innerHTML = `<span style="width:110px;overflow:hidden;text-overflow:ellipsis" title="${esc(at.name)}">${esc(at.name)}</span>
+      <input type="text" class="av" value="${esc(at.value)}"><button title="Delete">×</button>`;
+    row.querySelector('input').oninput = e => {
+      sel.setAttribute(at.name, e.target.value);
+      if (at.name === 'id') refreshList();
+      hl();
+    };
+    row.querySelector('button').onclick = () => { sel.removeAttribute(at.name); renderAttrs(); refreshList(); hl(); };
+    box.appendChild(row);
+  });
+}
+
+/* ---------- parameters ---------- */
+function renderParams() {
+  const box = $('params'); box.innerHTML = '';
+  params.forEach((p, i) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const def = p.type === 'HmiColor'
+      ? `<input type="color" class="av" value="#${p.default.slice(4).toLowerCase()}">`
+      : `<select class="av"><option ${p.default === 'false' ? 'selected' : ''}>false</option><option ${p.default === 'true' ? 'selected' : ''}>true</option></select>`;
+    row.innerHTML = `<input class="pn" value="${esc(p.name)}"><span class="tag">${p.type}</span>${def}<button title="Delete">×</button>`;
+    row.querySelector('.pn').onchange = e => {
+      const nn = e.target.value.trim();
+      if (!ID_RE.test(nn) || params.some((q, j) => j !== i && q.name === nn)) { alert('Invalid or duplicate name.'); return renderParams(); }
+      binds.forEach(b => ['fill','stroke','show'].forEach(k => { if (b[k] === p.name) b[k] = nn; }));
+      p.name = nn; renderProps();
+    };
+    row.querySelector('.av').onchange = e => {
+      p.default = p.type === 'HmiColor' ? '0xFF' + e.target.value.slice(1).toUpperCase() : e.target.value;
+    };
+    row.querySelector('button').onclick = () => {
+      binds.forEach((b, el) => { ['fill','stroke','show'].forEach(k => { if (b[k] === p.name) delete b[k]; }); if (!b.fill && !b.stroke && !b.show) binds.delete(el); });
+      params.splice(i, 1); renderParams(); refreshList(); renderProps();
+    };
+    box.appendChild(row);
+  });
+}
+function addParam(type) {
+  let n = 1, base = type === 'HmiColor' ? 'Color' : 'Show';
+  while (params.some(q => q.name === base + n)) n++;
+  params.push({name: base + n, type, default: type === 'HmiColor' ? '0xFF000000' : 'false'});
+  renderParams(); renderProps();
+}
+$('addColor').onclick = () => addParam('HmiColor');
+$('addBool').onclick = () => addParam('boolean');
+$('bindAll').onclick = () => {
+  const c = params.find(p => p.type === 'HmiColor');
+  if (!svg || !c) return alert('Load an SVG and define at least one color parameter.');
+  shapes().filter(el => FLAT.has(el.localName)).forEach(el => {
+    const o = binds.get(el) || {}, f = eff(el, 'fill'), s = eff(el, 'stroke');
+    if (f !== 'none') o.fill = c.name;
+    if (s != null && s !== 'none') o.stroke = c.name;
+    binds.set(el, o);
+  });
+  refreshList(); renderProps();
+};
+
+/* ---------- export ---------- */
+// effective value of an inherited attribute (walks up to the svg root)
+function eff(el, n) {
+  for (let e = el; e && e !== $('stage'); e = e.parentElement) if (e.hasAttribute(n)) return e.getAttribute(n);
+  return null;
+}
+function ser(el, ind) {
+  const tag = el.localName, b = binds.get(el) || {}, flat = FLAT.has(tag), pad = '  '.repeat(ind);
+  const a = [];
+  for (const at of el.attributes) {
+    if (at.name.startsWith('xmlns')) continue;
+    if ((flat || tag === 'g') && PRES.includes(at.name)) continue;
+    if (b.show && at.name === 'display') continue;
+    a.push(`${at.name}="${esc(at.value)}"`);
+  }
+  if (flat) for (const n of PRES) {
+    if (b[n]) continue;
+    let v = eff(el, n); if (v == null) continue;
+    if (v === 'currentColor') v = '#000000';
+    a.push(`${n}="${esc(v)}"`);
+  }
+  if (b.fill) a.push(`hmi-bind:fill="{{Converter.RGBA(ParamProps.${b.fill})}}"`);
+  if (b.stroke) a.push(`hmi-bind:stroke="{{Converter.RGBA(ParamProps.${b.stroke})}}"`);
+  if (b.show) a.push(`hmi-bind:display="{{ ${b.neg ? '!' : ''}ParamProps.${b.show} ? 'inline' : 'none' }}"`);
+  const open = `${pad}<${tag}${a.map((x, i) => (i ? '\n' + pad + '  ' : ' ') + x).join('')}`;
+  const kids = [...el.childNodes].filter(n => (n.nodeType === 1 && !SKIP_TAGS.has(n.localName)) || (n.nodeType === 3 && n.textContent.trim()));
+  if (!kids.length) return open + ' />';
+  const inner = kids.map(n => n.nodeType === 1 ? ser(n, ind + 1) : pad + '  ' + esc(n.textContent.trim().replace(/>/g, '&gt;'))).join('\n');
+  return `${open}>\n${inner}\n${pad}</${tag}>`;
+}
+function build() {
+  const name = $('name').value.trim(), ver = $('ver').value.trim() || '1.0.0';
+  const kids = [...svg.childNodes].filter(n => n.nodeType === 1 && !SKIP_TAGS.has(n.localName));
+  return `<!DOCTYPE svg PUBLIC "-//SIEMENS//DTD SVG 1.0 TIA-HMI//EN" "http://tia.siemens.com/graphics/svg/1.8/dtd/svg18-hmi.dtd">
+<!-- SIMATIC WINCC Copyright (C) Siemens AG 2017. All Rights Reserved. -->
+<svg xmlns="http://www.w3.org/2000/svg"
+     xmlns:xlink="http://www.w3.org/1999/xlink"
+     xmlns:hmi-bind--xlink="http://svg.siemens.com/hmi/bind/xlink/"
+     xmlns:hmi="http://svg.siemens.com/hmi/"
+     xmlns:hmi-bind="http://svg.siemens.com/hmi/bind/"
+     xmlns:hmi-element="http://svg.siemens.com/hmi/element/"
+     xmlns:hmi-feature="http://svg.siemens.com/hmi/feature/"
+     xmlns:hmi-event="http://svg.siemens.com/hmi/event/"
+     viewBox="${esc(svg.getAttribute('viewBox'))}"
+     preserveAspectRatio="none">
+  <hmi:self type="widget" displayName="${name}" name="extended.${name}" version="${esc(ver)}">
+${params.map(p => `    <hmi:paramDef name="${p.name}" type="${p.type}" default="${p.default}" />`).join('\n')}
+  </hmi:self>
+${kids.map(k => ser(k, 1)).join('\n')}
+</svg>
+`;
+}
+function check() {
+  const m = [], name = $('name').value.trim();
+  if (!svg) return [['err', 'No SVG loaded.']];
+  if (!ID_RE.test(name)) m.push(['err', 'The widget name may only contain letters, digits and _ and cannot start with a digit.']);
+  if (!params.some(p => p.type === 'HmiColor')) m.push(['warn', 'No color parameter exposed.']);
+  const all = shapes().filter(el => FLAT.has(el.localName));
+  const unbound = all.filter(el => { const b = binds.get(el); return !b || (!b.fill && !b.stroke); });
+  if (unbound.length) m.push(['warn', `${unbound.length} shape(s) without a bound color: ${unbound.map(e => e.id).join(', ')}`]);
+  if ([...binds.values()].some(b => b.stroke)) m.push(['warn', 'stroke binding: not present in the verified files, test it in TIA Portal.']);
+  if (svg.querySelector('style,[class],[style]')) m.push(['warn', 'Found <style>, class or style: Unified expects presentation attributes, convert them by hand.']);
+  m.push(['ok', 'Structural check done. The file has not been imported into TIA Portal.']);
+  return m;
+}
+function log(m) { $('log').innerHTML = m.map(([c, t]) => `<div class="${c}">${esc(t)}</div>`).join(''); }
+
+$('preview').onclick = () => {
+  if (!svg) return;
+  $('out').style.display = 'block'; $('out').value = build(); log(check());
+};
+$('export').onclick = () => {
+  const m = check(); log(m);
+  if (!svg || m.some(x => x[0] === 'err')) return;
+  const url = URL.createObjectURL(new Blob([build()], {type: 'application/octet-stream'}));
+  const a = document.createElement('a');
+  a.href = url; a.download = $('name').value.trim() + '.svghmi';
+  document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+};
+
+renderParams();
+</script>
+</body>
+</html>
